@@ -1,5 +1,3 @@
-import type { StoreApi } from 'zustand';
-import type { AppState } from './useAppStore';
 import type { AccountStatus } from '../../../shared/types.ts';
 
 // A re-authorization restores the same person's draft, but never resumes the send.
@@ -17,13 +15,4 @@ export function homeDraftKey(account: AccountStatus | null) {
 
 export function agentDraftKey(projectId?: string | null, canvasId?: string, sessionId?: string) {
   return JSON.stringify([projectId, canvasId, sessionId]);
-}
-
-// Until the peer account resolves, new keystrokes have no verified owner unless a workspace is confirmed.
-export function beginPeerHomeChange(store: StoreApi<AppState>) {
-  const { accountStatus, startupDraftScope, startupHomePrompt } = store.getState();
-  if (accountStatus || startupDraftScope) return;
-  // Text already stored for an owner stays there. Other text waits in place for the result.
-  if (startupHomePrompt.resolved) store.setState({ startupHomePrompt: { peerChange: true } });
-  else startupHomePrompt.peerChange = true;
 }

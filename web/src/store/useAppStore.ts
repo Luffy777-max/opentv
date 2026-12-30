@@ -18,7 +18,7 @@ import { useSyncExternalStore } from 'react';
 import type { Preferences } from './preferences';
 import type { CreateProjectInput } from './createProject';
 import type { StartupHomePrompt } from '../components/home/homePrompt';
-import { agentDraftScope, beginPeerHomeChange } from './draftScope';
+import { agentDraftScope } from './draftScope';
 import { createUiPreferencesSync } from './uiPreferencesSync';
 import { createStore, useStore, type StoreApi } from 'zustand';
 import { hasConnectionContent, markConnectionChanges, reconnectScriptShots } from './canvasRegeneration';
@@ -1226,6 +1226,14 @@ function createAppStore(
 
   const { hasUnsavedChanges } = canvasSaves;
   let pendingAccountChange: Promise<unknown> | undefined;
+  // Until the peer account resolves, new keystrokes have no verified owner unless a workspace is confirmed.
+  function beginPeerHomeChange() {
+    const { accountStatus, startupDraftScope, startupHomePrompt } = store.getState();
+    if (mountedBuild || accountStatus || startupDraftScope) return;
+    // Text already stored for an owner stays there. Other text waits in place for the result.
+    if (startupHomePrompt.resolved) store.setState({ startupHomePrompt: { peerChange: true } });
+    else startupHomePrompt.peerChange = true;
+  }
   let changeSequence = 0;
   function notifyAccountChange(key = ACCOUNT_CHANGE_KEY, phase = 'updated') {
     if (capabilities !== standalone || signal.aborted) return;
@@ -1552,7 +1560,6 @@ function createAppStore(
     pendingCheckout = false;
   }
   let accountRequest = 0;
-  let retryHomeLookup: number | undefined;
   let loginAttempt = 0;
   let lastLoginHook: OpenTvHookId = 'settings_account_signin';
   const fallback = createLoginFallback(() => getHost().surface === 'web');
@@ -1785,10 +1792,9 @@ function createAppStore(
       const accountReady = Promise.all([local, account]).then(([settingsR, [accountR]]) => {
         if (accountR.status === 'fulfilled' && accountR.value.ok && accountAtStart === accountRequest) {
           const { accountStatus, billing } = accountR.value.data;
+          // Only the initial lookup can assign an unscoped edit to a signed-in owner.
           if (!get().accountStatus && !get().bootstrapped && accountStatus.signedIn) get().startupHomePrompt.save?.(accountStatus);
           set({ accountStatus, startupHomePrompt: {}, ...(billingAtStart === billingVersion && { billing }) });
-        } else if (!mountedBuild && !host && accountAtStart === accountRequest) {
-          retryHomeLookup = accountAtStart;
         }
         if (mountedBuild || host) return;
         const currentState = get();
@@ -3612,14 +3618,10 @@ function createAppStore(
   },
 
   refreshAccount: async (refresh, opts) => {
-    if (!mountedBuild && opts?.fromOtherTab) beginPeerHomeChange(store);
+    if (opts?.fromOtherTab) beginPeerHomeChange();
     if (pendingAccountChange) await pendingAccountChange.catch(() => null);
     if (signal.aborted) return null;
-    // Only uninterrupted retries of the initial lookup can inherit the pending edit.
-    // Login, logout and workspace changes advance accountRequest independently.
-    const retryHome = !opts?.fromOtherTab && retryHomeLookup === accountRequest;
     const version = ++accountRequest;
-    if (retryHome) retryHomeLookup = version;
     const summary = billingVersion;
     const result = await accountSnapshot(capabilities, refresh);
     if (version !== accountRequest) return get().accountStatus;
@@ -3628,8 +3630,6 @@ function createAppStore(
       return null;
     }
     const { accountStatus, billing } = result.data;
-    if (retryHome && !get().accountStatus && accountStatus.signedIn) get().startupHomePrompt.save?.(accountStatus);
-    retryHomeLookup = undefined;
     const changed = accountAccessChanged(get().accountStatus, accountStatus);
     if (opts?.fromOtherTab && (!accountStatus.loginPending || get().accountStatus?.loginId !== accountStatus.loginId)) stopLoginPoll?.();
     set(state => ({
@@ -3675,7 +3675,7 @@ function createAppStore(
     if (!get().standalone && (fromOtherTab || !pendingCheckout)) return;
     if (fromOtherTab) {
       ++accountRequest;
-      if (!mountedBuild) beginPeerHomeChange(store);
+      beginPeerHomeChange();
     }
     if (pendingAccountChange) await pendingAccountChange.catch(() => null);
     if (signal.aborted) return;
@@ -3689,7 +3689,7 @@ function createAppStore(
   beginPeerLogin: () => {
     if (mountedBuild || !get().standalone || pendingAccountChange || get().accountStatus?.signedIn) return false;
     ++accountRequest;
-    beginPeerHomeChange(store);
+    beginPeerHomeChange();
     set({ loginNotice: 'starting', loginIncomplete: false });
     stopLoginPoll?.();
     return true;

@@ -903,17 +903,24 @@ test('featured template failures explain the next step and show only bounded det
   await checkFailure(page, creationFailure['zh-CN'].template, false);
 });
 
-test('Home retries a failed startup lookup on return without losing an edit or clear', { timeout: 60000 }, async t => {
+test('Home retries a failed startup lookup without assigning edits to an unconfirmed owner', { timeout: 60000 }, async t => {
   const studio = await openStudio(t);
   if (!studio) return;
   const { page, url } = studio;
   const home = '[data-testid="home-composer-input"]';
-  const account = { signedIn: true, userId: 'creator', workspaceId: 'one' };
+  const original = { signedIn: true, userId: 'creator', workspaceId: 'one' };
+  const other = { ...original, workspaceId: 'two' };
+  let account = original;
+  let scope: string | undefined;
+  let projects: ReturnType<typeof Promise.withResolvers<void>> | undefined;
   let failure: ReturnType<typeof Promise.withResolvers<void>> | undefined;
   await page.setRequestInterception(true);
   page.on('request', async request => {
     const { pathname, search } = new URL(request.url());
-    if (pathname === '/api/projects') return request.respond({ contentType: 'application/json', body: '{"projects":[]}' });
+    if (pathname === '/api/projects') {
+      if (projects) await projects.promise;
+      return request.respond({ contentType: 'application/json', body: JSON.stringify({ projects: [], draftScope: scope }) });
+    }
     if (pathname !== '/api/account/status') return request.continue();
     if (failure && !search) {
       await failure.promise;
@@ -923,15 +930,28 @@ test('Home retries a failed startup lookup on return without losing an edit or c
   });
   const ready = () => page.waitForSelector(home + '[data-draft-ready="true"]');
   const value = () => page.$eval(home, el => (el as HTMLTextAreaElement).value);
+  account = other;
+  await page.goto(url);
+  await ready();
+  await page.type(home, 'other draft');
+  account = original;
   await page.goto(url);
   await ready();
   await page.type(home, 'old');
-  for (const expected of ['replacement', '']) {
+  for (const { confirmed, clear, changed, expected } of [
+    { confirmed: false, clear: false, changed: true, expected: 'other draft' },
+    { confirmed: false, clear: true, changed: true, expected: 'other draft' },
+    { confirmed: true, clear: false, changed: false, expected: 'replacement' },
+    { confirmed: true, clear: true, changed: false, expected: '' },
+  ]) {
+    account = original;
+    scope = confirmed ? JSON.stringify([original.userId, original.workspaceId]) : undefined;
+    projects = Promise.withResolvers<void>();
     failure = Promise.withResolvers<void>();
     await page.goto(url, { waitUntil: 'domcontentloaded' });
     await page.waitForSelector(home + '[data-draft-ready="false"]');
     await page.type(home, 'replacement');
-    if (!expected) {
+    if (clear) {
       await page.$eval(home, el => (el as HTMLTextAreaElement).select());
       await page.keyboard.press('Backspace');
     }
@@ -939,6 +959,10 @@ test('Home retries a failed startup lookup on return without losing an edit or c
     failure.resolve();
     await (await failed).text();
     failure = undefined;
+    projects.resolve();
+    projects = undefined;
+    if (confirmed) await ready();
+    if (changed) account = other;
     const refreshed = page.waitForResponse(r => r.url().includes('/api/account/status?refresh=true'));
     // Move focus to a child frame and back without depending on background-tab visibility.
     await page.evaluate(() => {
@@ -950,8 +974,15 @@ test('Home retries a failed startup lookup on return without losing an edit or c
     assert.equal((await refreshed).status(), 200);
     await ready();
     assert.equal(await value(), expected);
+    scope = undefined;
     await page.goto(url);
     await ready();
     assert.equal(await value(), expected);
+    if (changed) {
+      account = original;
+      await page.goto(url);
+      await ready();
+      assert.equal(await value(), 'old');
+    }
   }
 });
