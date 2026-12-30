@@ -18,7 +18,7 @@ import { useSyncExternalStore } from 'react';
 import type { Preferences } from './preferences';
 import type { CreateProjectInput } from './createProject';
 import type { StartupHomePrompt } from '../components/home/homePrompt';
-import { agentDraftScope } from './draftScope';
+import { agentDraftScope, beginPeerHomeChange } from './draftScope';
 import { createUiPreferencesSync } from './uiPreferencesSync';
 import { createStore, useStore, type StoreApi } from 'zustand';
 import { hasConnectionContent, markConnectionChanges, reconnectScriptShots } from './canvasRegeneration';
@@ -195,9 +195,6 @@ export function normalizeSettingsSection(section?: string): SettingsSection {
 
 export type { CanvasHistorySnapshot } from './canvasHistory';
 
-export function agentDraftKey(projectId?: string | null, canvasId?: string, sessionId?: string) {
-  return JSON.stringify([projectId, canvasId, sessionId]);
-}
 export type DrawerKind = 'nodes' | 'materials' | 'assets' | 'add' | 'tools' | null;
 export type AgentDockMode = 'sidebar' | 'floating' | 'closed';
 export type CanvasToolMode = 'select' | 'pan';
@@ -1127,7 +1124,7 @@ export const planLabel = (state: AppState) =>
 
 export const ACCOUNT_CHANGE_KEY = 'opentv.accountChanged';
 
-export { agentDraftScope, homeDraftKey } from './draftScope';
+export { agentDraftKey, agentDraftScope, homeDraftKey } from './draftScope';
 
 function productLocale(locale: string): Locale {
   return matchLanguage(locale) ?? 'en-US';
@@ -1229,15 +1226,6 @@ function createAppStore(
 
   const { hasUnsavedChanges } = canvasSaves;
   let pendingAccountChange: Promise<unknown> | undefined;
-  // Until the peer account resolves, new keystrokes have no verified owner unless a workspace is confirmed.
-  function beginPeerHomeChange() {
-    const { accountStatus, startupDraftScope, startupHomePrompt } = store.getState();
-    if (mountedBuild || accountStatus || startupDraftScope) return;
-    // Text already stored for an owner stays there. Other text waits in place for the result.
-    if (startupHomePrompt.resolved) store.setState({ startupHomePrompt: { peerChange: true } });
-    else startupHomePrompt.peerChange = true;
-  }
-
   let changeSequence = 0;
   function notifyAccountChange(key = ACCOUNT_CHANGE_KEY, phase = 'updated') {
     if (capabilities !== standalone || signal.aborted) return;
@@ -1564,6 +1552,7 @@ function createAppStore(
     pendingCheckout = false;
   }
   let accountRequest = 0;
+  let retryHomeLookup: number | undefined;
   let loginAttempt = 0;
   let lastLoginHook: OpenTvHookId = 'settings_account_signin';
   const fallback = createLoginFallback(() => getHost().surface === 'web');
@@ -1796,9 +1785,10 @@ function createAppStore(
       const accountReady = Promise.all([local, account]).then(([settingsR, [accountR]]) => {
         if (accountR.status === 'fulfilled' && accountR.value.ok && accountAtStart === accountRequest) {
           const { accountStatus, billing } = accountR.value.data;
-          // Only the initial lookup can assign an unscoped edit to a signed-in owner.
           if (!get().accountStatus && !get().bootstrapped && accountStatus.signedIn) get().startupHomePrompt.save?.(accountStatus);
           set({ accountStatus, startupHomePrompt: {}, ...(billingAtStart === billingVersion && { billing }) });
+        } else if (!mountedBuild && !host && accountAtStart === accountRequest) {
+          retryHomeLookup = accountAtStart;
         }
         if (mountedBuild || host) return;
         const currentState = get();
@@ -3622,10 +3612,14 @@ function createAppStore(
   },
 
   refreshAccount: async (refresh, opts) => {
-    if (opts?.fromOtherTab) beginPeerHomeChange();
+    if (!mountedBuild && opts?.fromOtherTab) beginPeerHomeChange(store);
     if (pendingAccountChange) await pendingAccountChange.catch(() => null);
     if (signal.aborted) return null;
+    // Only uninterrupted retries of the initial lookup can inherit the pending edit.
+    // Login, logout and workspace changes advance accountRequest independently.
+    const retryHome = !opts?.fromOtherTab && retryHomeLookup === accountRequest;
     const version = ++accountRequest;
+    if (retryHome) retryHomeLookup = version;
     const summary = billingVersion;
     const result = await accountSnapshot(capabilities, refresh);
     if (version !== accountRequest) return get().accountStatus;
@@ -3634,6 +3628,8 @@ function createAppStore(
       return null;
     }
     const { accountStatus, billing } = result.data;
+    if (retryHome && !get().accountStatus && accountStatus.signedIn) get().startupHomePrompt.save?.(accountStatus);
+    retryHomeLookup = undefined;
     const changed = accountAccessChanged(get().accountStatus, accountStatus);
     if (opts?.fromOtherTab && (!accountStatus.loginPending || get().accountStatus?.loginId !== accountStatus.loginId)) stopLoginPoll?.();
     set(state => ({
@@ -3679,7 +3675,7 @@ function createAppStore(
     if (!get().standalone && (fromOtherTab || !pendingCheckout)) return;
     if (fromOtherTab) {
       ++accountRequest;
-      beginPeerHomeChange();
+      if (!mountedBuild) beginPeerHomeChange(store);
     }
     if (pendingAccountChange) await pendingAccountChange.catch(() => null);
     if (signal.aborted) return;
@@ -3693,7 +3689,7 @@ function createAppStore(
   beginPeerLogin: () => {
     if (mountedBuild || !get().standalone || pendingAccountChange || get().accountStatus?.signedIn) return false;
     ++accountRequest;
-    beginPeerHomeChange();
+    beginPeerHomeChange(store);
     set({ loginNotice: 'starting', loginIncomplete: false });
     stopLoginPoll?.();
     return true;
@@ -3762,6 +3758,9 @@ function createAppStore(
     if (!result.ok) {
       if (localLogin) set({ loginNotice: opts?.inlineError ? undefined : 'network_error' });
       else if (!opts?.inlineError) reportCapabilityError(result.error);
+      if (localLogin && version === accountRequest && !get().accountStatus && get().startupHomePrompt.save) {
+        await get().refreshAccount(true, { skipModels: true });
+      }
       return false;
     }
     const { account, started } = result.data;

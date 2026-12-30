@@ -646,10 +646,12 @@ for (const outcome of ['fails', 'confirms the workspace', 'changes the workspace
 const guest = { signedIn: false };
 const waiting = { ...guest, connectorInstalled: true, loginPending: true, loginId: 'own' };
 const unavailable = { ...guest, connectorInstalled: false };
-for (const { event, key, during, result, clear } of [
+for (const { event, key, during, result, clear, httpError } of [
   { event: 'a peer login fails', key: 'opentv.loginChanged', result: { ...guest, loginCreateFailed: true } },
   { event: 'a peer login is cancelled', key: 'opentv.loginChanged', during: { ...guest, loginPending: true, loginId: 'peer' }, result: guest },
   { event: 'a peer logout ends signed out', key: 'opentv.accountChanged', result: guest },
+  { event: 'login returns HTTP 500', result: guest, httpError: true },
+  { event: 'login returns HTTP 500', result: guest, httpError: true, clear: true },
   { event: 'its own login fails', result: unavailable },
   { event: 'its own login fails', result: unavailable, clear: true },
   { event: 'its own login keeps waiting', result: waiting },
@@ -674,6 +676,7 @@ for (const { event, key, during, result, clear } of [
       if (pathname === '/api/projects' && request.method() === 'GET') return json({ projects: [] });
       if (pathname === '/api/account/status' || pathname === '/api/account/login') {
         await (search || request.method() === 'POST' ? refresh.promise : startup);
+        if (httpError && pathname === '/api/account/login') return request.respond(failedResponse);
         return json({ account });
       }
       return request.continue();
@@ -688,7 +691,8 @@ for (const { event, key, during, result, clear } of [
       account = status;
       const answered = page.waitForResponse(response => response.url().includes(key ? '/api/account/status?' : '/api/account/login'));
       refresh.resolve();
-      await answered;
+      const response = await answered;
+      if (httpError) assert.equal(response.status(), 500);
       await page.waitForSelector(home + '[data-draft-ready="true"]');
     }
     const value = () => page.$eval(home, el => (el as HTMLTextAreaElement).value);
@@ -726,8 +730,8 @@ for (const { event, key, during, result, clear } of [
       await page.keyboard.press('Backspace');
     } else if (key !== 'opentv.loginChanged') await page.type(home, ' during');
     await answer(result);
-    if (!clear) await page.type(home, ' after');
-    const kept = clear ? '' : 'before during after';
+    if (!clear && !httpError) await page.type(home, ' after');
+    const kept = clear ? '' : httpError ? 'before during' : 'before during after';
     assert.equal(await value(), kept);
     assert.equal(await reopen(guest), kept);
     assert.equal(await reopen(creator), 'workspace draft');
@@ -897,4 +901,57 @@ test('featured template failures explain the next step and show only bounded det
   await page.goto(url + '/featured?lang=zh');
   await page.locator('[data-testid="remix-template-custom-test"]').click();
   await checkFailure(page, creationFailure['zh-CN'].template, false);
+});
+
+test('Home retries a failed startup lookup on return without losing an edit or clear', { timeout: 60000 }, async t => {
+  const studio = await openStudio(t);
+  if (!studio) return;
+  const { page, url } = studio;
+  const home = '[data-testid="home-composer-input"]';
+  const account = { signedIn: true, userId: 'creator', workspaceId: 'one' };
+  let failure: ReturnType<typeof Promise.withResolvers<void>> | undefined;
+  await page.setRequestInterception(true);
+  page.on('request', async request => {
+    const { pathname, search } = new URL(request.url());
+    if (pathname === '/api/projects') return request.respond({ contentType: 'application/json', body: '{"projects":[]}' });
+    if (pathname !== '/api/account/status') return request.continue();
+    if (failure && !search) {
+      await failure.promise;
+      return request.respond({ status: 503, contentType: 'application/json', body: '{}' });
+    }
+    return request.respond({ contentType: 'application/json', body: JSON.stringify({ account }) });
+  });
+  const ready = () => page.waitForSelector(home + '[data-draft-ready="true"]');
+  const value = () => page.$eval(home, el => (el as HTMLTextAreaElement).value);
+  await page.goto(url);
+  await ready();
+  await page.type(home, 'old');
+  for (const expected of ['replacement', '']) {
+    failure = Promise.withResolvers<void>();
+    await page.goto(url, { waitUntil: 'domcontentloaded' });
+    await page.waitForSelector(home + '[data-draft-ready="false"]');
+    await page.type(home, 'replacement');
+    if (!expected) {
+      await page.$eval(home, el => (el as HTMLTextAreaElement).select());
+      await page.keyboard.press('Backspace');
+    }
+    const failed = page.waitForResponse(r => r.url().endsWith('/api/account/status') && r.status() === 503);
+    failure.resolve();
+    await (await failed).text();
+    failure = undefined;
+    const refreshed = page.waitForResponse(r => r.url().includes('/api/account/status?refresh=true'));
+    // Move focus to a child frame and back without depending on background-tab visibility.
+    await page.evaluate(() => {
+      const frame = document.body.appendChild(document.createElement('iframe'));
+      frame.contentWindow?.focus();
+      window.focus();
+      frame.remove();
+    });
+    assert.equal((await refreshed).status(), 200);
+    await ready();
+    assert.equal(await value(), expected);
+    await page.goto(url);
+    await ready();
+    assert.equal(await value(), expected);
+  }
 });
