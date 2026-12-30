@@ -1016,3 +1016,68 @@ test('Home retries a failed startup lookup without assigning edits to an unconfi
     }
   }
 });
+
+test('Home recovers early writing separately after a 503 only for a matching workspace', { timeout: 45000 }, async t => {
+  const studio = await openStudio(t);
+  if (!studio) return;
+  const { page, url } = studio;
+  const home = '[data-testid="home-composer-input"]';
+  const recovery = '[data-testid="home-recovered-draft"]';
+  const ready = () => page.waitForSelector(home + '[data-draft-ready="true"]');
+  const value = () => page.$eval(home, el => (el as HTMLTextAreaElement).value);
+  const original = { signedIn: true, userId: 'creator', workspaceId: 'A', accountScope: 'session-A', activeWorkspace: { workspaceId: 'A' } };
+  let account = original;
+  let failure: ReturnType<typeof Promise.withResolvers<void>> | undefined;
+  await page.setRequestInterception(true);
+  page.on('request', async request => {
+    const { pathname, search } = new URL(request.url());
+    const json = (body: object) => request.respond({ contentType: 'application/json', body: JSON.stringify(body) });
+    if (pathname === '/api/projects') return json({ projects: [], recoveryScope: original.accountScope });
+    if (pathname !== '/api/account/status') return request.continue();
+    if (failure && !search) {
+      await failure.promise;
+      return request.respond({ status: 503, contentType: 'application/json', body: '{}' });
+    }
+    return json({ account });
+  });
+  await page.goto(url);
+  await ready();
+  await page.type(home, 'workspace draft');
+  failure = Promise.withResolvers<void>();
+  const projects = page.waitForResponse(r => r.url().endsWith('/api/projects'));
+  await page.goto(url, { waitUntil: 'domcontentloaded' });
+  await (await projects).text();
+  await page.waitForSelector(home + '[data-draft-ready="false"]');
+  await page.type(home, 'unassigned writing');
+  const failed = page.waitForResponse(r => r.status() === 503 && r.url().endsWith('/api/account/status'));
+  failure.resolve();
+  await (await failed).text();
+  failure = undefined;
+  await page.evaluate(() => {
+    const frame = document.body.appendChild(document.createElement('iframe'));
+    frame.contentWindow?.focus();
+    window.focus();
+    frame.remove();
+  });
+  await ready();
+  assert.equal(await value(), 'workspace draft');
+  const recovered = () => page.$eval(recovery, el => (el as HTMLTextAreaElement).value);
+  assert.equal(await recovered(), 'unassigned writing');
+  await page.locator(home).fill('later edit');
+  account = { ...original, workspaceId: 'B', accountScope: 'session-B', activeWorkspace: { workspaceId: 'B' } };
+  await page.reload();
+  await ready();
+  assert.equal(await value(), '');
+  assert.equal(await page.$(recovery), null);
+  account = original;
+  await page.reload();
+  await ready();
+  assert.equal(await value(), 'later edit');
+  assert.equal(await recovered(), 'unassigned writing');
+  await page.click('details:has([data-testid="home-recovered-draft"]) summary');
+  await page.click('[data-testid="home-dismiss-recovery"]');
+  await page.reload();
+  await ready();
+  assert.equal(await value(), 'later edit');
+  assert.equal(await page.$(recovery), null);
+});

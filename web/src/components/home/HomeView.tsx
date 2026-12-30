@@ -58,6 +58,7 @@ import {
 import { FeaturedTemplateWall } from './FeaturedTemplateWall';
 import { HomeImportMenu } from './HomeImportMenu';
 import { useHomePrompt } from './homePrompt';
+import { HomeRecovery } from './HomeRecovery';
 import { HomeExamples } from './HomeExamples';
 import { HomeSeedanceBanner } from './HomeSeedanceBanner';
 import { ProjectListNotice } from './ProjectListNotice';
@@ -801,6 +802,7 @@ export function HomeView() {
 
       <section className="otv-home-agent-band" aria-label={t.home.composerAgentBadge}>
         <div className="otv-home-agent-inner">
+          <HomeRecovery />
           <div
             ref={composerCardRef}
             className="otv-composer-card"
@@ -913,9 +915,7 @@ export function HomeView() {
               aria-label={t.home.composerPlaceholder}
               placeholder={t.home.composerPlaceholder}
               value={setupPrompt ?? prompt}
-              onCompositionStart={() => {
-                composingRef.current = true;
-              }}
+              onCompositionStart={() => { composingRef.current = true; }}
               onCompositionEnd={(e) => {
                 composingRef.current = false;
                 markDraftEditedIfNeeded(e.currentTarget.value);

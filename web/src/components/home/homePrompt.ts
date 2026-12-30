@@ -9,6 +9,7 @@ const pending = new WeakMap<Preferences, Map<string, string>>();
 
 export interface StartupHomePrompt {
   peerChange?: boolean;
+  recoveryScope?: string | null; // null invalidates even a project response still in flight.
   value?: string;
   saved?: (key: string) => string | null;
   save?: (owner: AccountStatus | string) => void;

@@ -102,3 +102,52 @@ for (const { scenario, account, expected, clear, peerDraft, peerChange, login, c
     assert.equal(preferences.get(store.homeDraftKey(guest)), account === guest || account === locked ? (clear ? '' : 'new') : 'local');
   });
 }
+
+for (const scenario of ['match', 'cleared', 'no hint', 'late hint', 'rotated', 'peer change', 'authorization', 'proposed', 'unresolved']) {
+  test('Home separates recovery from saved workspace drafts: ' + scenario, async t => {
+    const { store, apiUrl, vite, storage } = await storeFixture(t);
+    const { startupHomePrompt } = await vite.ssrLoadModule('/src/components/home/homePrompt.ts');
+    const state = store.useAppStore.getState;
+    const { preferences, startupHomePrompt: startup } = state();
+    const account = {
+      ...original, accountScope: scenario === 'rotated' ? 'rotated' : 'verified',
+      activeWorkspace: { workspaceId: original.workspaceId },
+      workspaceConfirmationRequired: scenario === 'proposed', billingWorkspaceUnresolved: scenario === 'unresolved',
+    };
+    const projects = Promise.withResolvers<void>();
+    const lookup = Promise.withResolvers<void>();
+    t.mock.method(globalThis, 'fetch', async (url: string) => {
+      if (url.startsWith(apiUrl('/projects'))) {
+        await projects.promise;
+        return Response.json({ projects: [], recoveryScope: scenario === 'no hint' ? undefined : 'verified' });
+      }
+      if (url === apiUrl('/account/status')) {
+        await lookup.promise;
+        return new Response(null, { status: 503 });
+      }
+      if (url === apiUrl('/account/status?refresh=true')) return Response.json({ account });
+      return Response.json({ providers: [], agents: [], tasks: [], templates: [], models: [] });
+    });
+    const key = store.homeDraftKey(original);
+    preferences.set(key, 'workspace text');
+    const complete = state().bootstrap();
+    const draft = startupHomePrompt(preferences, startup);
+    if (scenario === 'late hint') draft.write('early');
+    projects.resolve();
+    await state().bootstrap('local');
+    draft.write('startup writing');
+    if (scenario === 'cleared') draft.write('');
+    lookup.resolve();
+    await complete;
+    preferences.set(key, 'newer tab edit');
+    const record = () => [...storage].find(([k]) => k.endsWith('.homeDrafts'))?.[1];
+    const before = record();
+    if (scenario === 'authorization') state().handleAppEvent({ type: 'account:updated' });
+    await state().syncAccountOnReturn(scenario === 'peer change');
+    assert.equal(preferences.get(key), 'newer tab edit');
+    assert.equal(record(), before);
+    const recovery = [...storage].find(([k]) => k.endsWith('.homeRecoveries'))?.[1];
+    if (scenario === 'match') assert.match(recovery ?? '', /startup writing/);
+    else assert.equal(recovery, undefined);
+  });
+}
