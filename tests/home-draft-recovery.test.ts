@@ -6,6 +6,9 @@ const original = { signedIn: true, userId: 'creator', workspaceId: 'one' };
 const workspace = { ...original, workspaceId: 'two' };
 const other = { ...original, userId: 'another' };
 const guest = { signedIn: false };
+const locked = { ...guest, credentialError: 'KEYCHAIN_UNAVAILABLE', error: 'Keychain unavailable' };
+const proposed = { ...workspace, workspaceConfirmationRequired: true };
+const unresolved = { signedIn: true, userId: original.userId, billingWorkspaceUnresolved: true };
 
 for (const { scenario, account, expected, clear, peerDraft, peerChange, login, confirmed, retryFailure } of [
   { scenario: 'confirmed edit', account: original, expected: 'new', confirmed: true },
@@ -21,10 +24,18 @@ for (const { scenario, account, expected, clear, peerDraft, peerChange, login, c
   { scenario: 'silent workspace switch after clear', account: workspace, expected: 'old', clear: true },
   { scenario: 'silent account switch after clear', account: other, expected: 'old', clear: true },
   { scenario: 'peer switched workspace', account: workspace, expected: 'old', peerChange: true },
+  { scenario: 'peer switched workspace after clear', account: workspace, expected: 'old', peerChange: true, clear: true },
   { scenario: 'peer switched account', account: other, expected: 'old', peerChange: true },
+  { scenario: 'peer switched account after clear', account: other, expected: 'old', peerChange: true, clear: true },
+  { scenario: 'workspace confirmation required', account: proposed, expected: 'old' },
+  { scenario: 'workspace confirmation required after clear', account: proposed, expected: 'old', clear: true },
+  { scenario: 'billing workspace unresolved', account: unresolved, expected: 'old' },
+  { scenario: 'billing workspace unresolved after clear', account: unresolved, expected: 'old', clear: true },
   { scenario: 'failed login, signed out', account: guest, expected: 'old', login: true },
   { scenario: 'failed login, signed-out clear', account: guest, expected: 'old', login: true, clear: true },
   { scenario: 'failed login, status retry also fails', account: guest, expected: 'old', login: true, retryFailure: true },
+  { scenario: 'failed login, locked keychain', account: locked, expected: 'old', login: true },
+  { scenario: 'failed login, locked keychain after clear', account: locked, expected: 'old', login: true, clear: true },
   { scenario: 'failed login, different account', account: other, expected: 'old', login: true },
 ]) {
   test(`Home draft recovery after an account lookup fails: ${scenario}`, async t => {
@@ -40,6 +51,7 @@ for (const { scenario, account, expected, clear, peerDraft, peerChange, login, c
     preferences.set(store.homeDraftKey(workspace), 'workspace');
     preferences.set(store.homeDraftKey(other), 'other');
     preferences.set(store.homeDraftKey(guest), 'local');
+    preferences.set(store.homeDraftKey(unresolved), 'unresolved workspace');
     t.mock.method(globalThis, 'fetch', async (url: string) => {
       if (url === apiUrl('/account/status')) {
         await lookup.promise;
@@ -48,7 +60,7 @@ for (const { scenario, account, expected, clear, peerDraft, peerChange, login, c
       if (url === apiUrl('/account/login')) return new Response(null, { status: 500 });
       if (url === apiUrl('/account/status?refresh=true')) {
         if (++refreshes === 1 && retryFailure) return new Response(null, { status: 503 });
-        return Response.json({ account });
+        return Response.json({ account: account === locked && refreshes > 1 ? guest : account });
       }
       if (url.startsWith(apiUrl('/projects'))) {
         await projects.promise;
@@ -76,10 +88,17 @@ for (const { scenario, account, expected, clear, peerDraft, peerChange, login, c
     } else {
       await state().syncAccountOnReturn(peerChange);
     }
+    if (account === locked) {
+      assert.equal(state().accountStatus, null);
+      assert.equal(preferences.get(store.homeDraftKey(guest)), 'local');
+      assert.equal(draft.read(), clear ? '' : 'new');
+      await state().syncAccountOnReturn();
+    }
     assert.equal(store.homeDraftKey(state().accountStatus), store.homeDraftKey(account));
+    assert.equal(preferences.get(store.homeDraftKey(unresolved)), 'unresolved workspace');
     assert.equal(preferences.get(store.homeDraftKey(workspace)), 'workspace');
     assert.equal(preferences.get(key), expected);
     assert.equal(preferences.get(store.homeDraftKey(other)), 'other');
-    assert.equal(preferences.get(store.homeDraftKey(guest)), account === guest ? (clear ? '' : 'new') : 'local');
+    assert.equal(preferences.get(store.homeDraftKey(guest)), account === guest || account === locked ? (clear ? '' : 'new') : 'local');
   });
 }

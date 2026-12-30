@@ -3625,7 +3625,7 @@ function createAppStore(
     const summary = billingVersion;
     const result = await accountSnapshot(capabilities, refresh);
     if (version !== accountRequest) return get().accountStatus;
-    if (!result.ok) {
+    if (!result.ok || (result.data.accountStatus.credentialError && !get().accountStatus && get().startupHomePrompt.save)) {
       if (opts?.fromOtherTab && get().loginNotice === 'starting') set({ loginNotice: undefined });
       return null;
     }

@@ -646,12 +646,15 @@ for (const outcome of ['fails', 'confirms the workspace', 'changes the workspace
 const guest = { signedIn: false };
 const waiting = { ...guest, connectorInstalled: true, loginPending: true, loginId: 'own' };
 const unavailable = { ...guest, connectorInstalled: false };
-for (const { event, key, during, result, clear, httpError } of [
+const locked = { ...unavailable, credentialError: 'KEYCHAIN_UNAVAILABLE', error: 'Keychain unavailable' };
+for (const { event, key, during, result, clear, httpError, keychainLocked } of [
   { event: 'a peer login fails', key: 'opentv.loginChanged', result: { ...guest, loginCreateFailed: true } },
   { event: 'a peer login is cancelled', key: 'opentv.loginChanged', during: { ...guest, loginPending: true, loginId: 'peer' }, result: guest },
   { event: 'a peer logout ends signed out', key: 'opentv.accountChanged', result: guest },
   { event: 'login returns HTTP 500', result: guest, httpError: true },
   { event: 'login returns HTTP 500', result: guest, httpError: true, clear: true },
+  { event: 'login returns HTTP 500 and keychain is locked', result: locked, httpError: true, keychainLocked: true },
+  { event: 'login returns HTTP 500 and keychain is locked', result: locked, httpError: true, keychainLocked: true, clear: true },
   { event: 'its own login fails', result: unavailable },
   { event: 'its own login fails', result: unavailable, clear: true },
   { event: 'its own login keeps waiting', result: waiting },
@@ -690,10 +693,15 @@ for (const { event, key, during, result, clear, httpError } of [
     async function answer(status: object) {
       account = status;
       const answered = page.waitForResponse(response => response.url().includes(key ? '/api/account/status?' : '/api/account/login'));
+      const checked = keychainLocked ? page.waitForResponse(response => response.url().includes('/api/account/status?refresh=true')) : undefined;
       refresh.resolve();
       const response = await answered;
       if (httpError) assert.equal(response.status(), 500);
-      await page.waitForSelector(home + '[data-draft-ready="true"]');
+      if (checked) {
+        await (await checked).text();
+        await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+        assert.equal(await page.$eval(home, el => el.getAttribute('data-draft-ready')), 'false');
+      } else await page.waitForSelector(home + '[data-draft-ready="true"]');
     }
     const value = () => page.$eval(home, el => (el as HTMLTextAreaElement).value);
     async function reopen(identity: object) {
@@ -733,7 +741,7 @@ for (const { event, key, during, result, clear, httpError } of [
     if (!clear && !httpError) await page.type(home, ' after');
     const kept = clear ? '' : httpError ? 'before during' : 'before during after';
     assert.equal(await value(), kept);
-    assert.equal(await reopen(guest), kept);
+    assert.equal(await reopen(guest), keychainLocked ? 'old guest draft' : kept);
     assert.equal(await reopen(creator), 'workspace draft');
   });
 }
@@ -910,7 +918,9 @@ test('Home retries a failed startup lookup without assigning edits to an unconfi
   const home = '[data-testid="home-composer-input"]';
   const original = { signedIn: true, userId: 'creator', workspaceId: 'one' };
   const other = { ...original, workspaceId: 'two' };
-  let account = original;
+  const proposed = { ...other, workspaceConfirmationRequired: true };
+  const unresolved = { signedIn: true, userId: original.userId, billingWorkspaceUnresolved: true };
+  let account: object = original;
   let scope: string | undefined;
   let projects: ReturnType<typeof Promise.withResolvers<void>> | undefined;
   let failure: ReturnType<typeof Promise.withResolvers<void>> | undefined;
@@ -930,6 +940,10 @@ test('Home retries a failed startup lookup without assigning edits to an unconfi
   });
   const ready = () => page.waitForSelector(home + '[data-draft-ready="true"]');
   const value = () => page.$eval(home, el => (el as HTMLTextAreaElement).value);
+  account = unresolved;
+  await page.goto(url);
+  await ready();
+  await page.type(home, 'unresolved draft');
   account = other;
   await page.goto(url);
   await ready();
@@ -938,11 +952,17 @@ test('Home retries a failed startup lookup without assigning edits to an unconfi
   await page.goto(url);
   await ready();
   await page.type(home, 'old');
-  for (const { confirmed, clear, changed, expected } of [
-    { confirmed: false, clear: false, changed: true, expected: 'other draft' },
-    { confirmed: false, clear: true, changed: true, expected: 'other draft' },
-    { confirmed: true, clear: false, changed: false, expected: 'replacement' },
-    { confirmed: true, clear: true, changed: false, expected: '' },
+  for (const { confirmed, clear, target, expected, peerChanged } of [
+    { confirmed: false, clear: false, target: other, expected: 'other draft' },
+    { confirmed: false, clear: true, target: other, expected: 'other draft' },
+    { confirmed: false, clear: false, target: other, expected: 'other draft', peerChanged: true },
+    { confirmed: false, clear: true, target: other, expected: 'other draft', peerChanged: true },
+    { confirmed: false, clear: false, target: proposed, expected: 'other draft' },
+    { confirmed: false, clear: true, target: proposed, expected: 'other draft' },
+    { confirmed: false, clear: false, target: unresolved, expected: 'unresolved draft' },
+    { confirmed: false, clear: true, target: unresolved, expected: 'unresolved draft' },
+    { confirmed: true, clear: false, target: original, expected: 'replacement' },
+    { confirmed: true, clear: true, target: original, expected: '' },
   ]) {
     account = original;
     scope = confirmed ? JSON.stringify([original.userId, original.workspaceId]) : undefined;
@@ -962,10 +982,13 @@ test('Home retries a failed startup lookup without assigning edits to an unconfi
     projects.resolve();
     projects = undefined;
     if (confirmed) await ready();
-    if (changed) account = other;
+    account = target;
     const refreshed = page.waitForResponse(r => r.url().includes('/api/account/status?refresh=true'));
-    // Move focus to a child frame and back without depending on background-tab visibility.
-    await page.evaluate(() => {
+    // Exercise the account-change notification and ordinary focus retry independently.
+    if (peerChanged) await page.evaluate(() => window.dispatchEvent(new StorageEvent('storage', {
+      key: 'opentv.accountChanged', newValue: 'updated:peer:1',
+    })));
+    else await page.evaluate(() => {
       const frame = document.body.appendChild(document.createElement('iframe'));
       frame.contentWindow?.focus();
       window.focus();
@@ -978,7 +1001,7 @@ test('Home retries a failed startup lookup without assigning edits to an unconfi
     await page.goto(url);
     await ready();
     assert.equal(await value(), expected);
-    if (changed) {
+    if (target !== original) {
       account = original;
       await page.goto(url);
       await ready();
