@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { storeFixture } from './fixtures/account-store.ts';
 
 const original = { signedIn: true, userId: 'creator', workspaceId: 'one' };
@@ -85,11 +86,17 @@ for (const { scenario, account, expected, clear, peerDraft, peerChange, login, c
         assert.equal(preferences.get(store.homeDraftKey(guest)), 'local');
         await state().syncAccountOnReturn();
       }
+      if (account === other) {
+        // The recovered account may not own this text, so it stays in the composer until the next account check.
+        assert.equal(state().accountStatus, null);
+        assert.equal(draft.read(), 'new');
+        await state().syncAccountOnReturn();
+      }
     } else {
       await state().syncAccountOnReturn(peerChange);
     }
     if (account === locked) {
-      assert.equal(state().accountStatus, null);
+      assert.equal(state().accountStatus?.credentialError, locked.credentialError);
       assert.equal(preferences.get(store.homeDraftKey(guest)), 'local');
       assert.equal(draft.read(), clear ? '' : 'new');
       await state().syncAccountOnReturn();
@@ -150,4 +157,137 @@ for (const scenario of ['match', 'cleared', 'no hint', 'late hint', 'rotated', '
     if (scenario === 'match') assert.match(recovery ?? '', /startup writing/);
     else assert.equal(recovery, undefined);
   });
+}
+
+const reauth = { ...guest, reauthRequired: true };
+const unassigned = 'homeDraft.recovery.unassigned';
+
+for (const { scenario, recovered, clear, peerDraft, focus, expected } of [
+  { scenario: 'signed-in recovery keeps an edit', recovered: original, expected: 'new' },
+  { scenario: 'signed-in recovery keeps a clear', recovered: original, clear: true, expected: null },
+  { scenario: 'signed-in recovery keeps a newer save from another tab', recovered: original, peerDraft: true, expected: 'peer\n\nnew' },
+  { scenario: 'signed-out recovery keeps an edit', recovered: guest, expected: 'new' },
+  { scenario: 'signed-out recovery keeps a clear', recovered: guest, clear: true, expected: null },
+  { scenario: 'expired session keeps an edit', recovered: reauth, expected: 'new' },
+  { scenario: 'focus refresh keeps an edit', recovered: original, focus: true, expected: 'new' },
+  { scenario: 'focus refresh keeps a clear', recovered: original, focus: true, clear: true, expected: null },
+]) {
+  test('Home waits for the startup project list before assigning text: ' + scenario, async t => {
+    const { store, apiUrl, vite } = await storeFixture(t);
+    const { startupHomePrompt } = await vite.ssrLoadModule('/src/components/home/homePrompt.ts');
+    const state = store.useAppStore.getState;
+    const { preferences, startupHomePrompt: startup } = state();
+    const projects = Promise.withResolvers<void>();
+    const lookup = Promise.withResolvers<void>();
+    const key = store.homeDraftKey(original);
+    preferences.set(key, 'old');
+    preferences.set(store.homeDraftKey(guest), 'local');
+    t.mock.method(globalThis, 'fetch', async (url: string) => {
+      if (url.startsWith(apiUrl('/projects'))) {
+        await projects.promise;
+        return Response.json({ projects: [], draftScope: JSON.stringify([original.userId, original.workspaceId]) });
+      }
+      if (url === apiUrl('/account/login')) return new Response(null, { status: 500 });
+      if (url === apiUrl('/account/status')) {
+        await lookup.promise;
+        return new Response(null, { status: 503 });
+      }
+      if (url === apiUrl('/account/status?refresh=true')) {
+        return Response.json({ account: recovered });
+      }
+      return Response.json({ providers: [], agents: [], tasks: [], templates: [], models: [] });
+    });
+    const complete = state().bootstrap();
+    const draft = startupHomePrompt(preferences, startup);
+    draft.write('new');
+    if (clear) draft.write('');
+    if (peerDraft) preferences.set(key, 'peer');
+    // A pending project list must not hold up the sign-in failure.
+    const returning = focus ? state().syncAccountOnReturn() : undefined;
+    if (!focus) assert.equal(await state().loginOpenDesign(), false);
+    // Give an early account check time to finish and claim the text.
+    if (focus) await delay(50);
+    assert.equal(preferences.get(key), peerDraft ? 'peer' : 'old');
+    projects.resolve();
+    await state().bootstrap('local');
+    await returning;
+    lookup.resolve();
+    await complete;
+    assert.equal(preferences.get(key), expected);
+    assert.equal(preferences.get(store.homeDraftKey(guest)), 'local');
+    assert.equal(preferences.get(unassigned), null);
+    assert.equal(state().recoveredHome, undefined);
+  });
+}
+
+test('Home keeps unassigned text in the composer after a failed sign-in, then sets it aside', async t => {
+  const { store, apiUrl, vite, storage } = await storeFixture(t);
+  const { startupHomePrompt } = await vite.ssrLoadModule('/src/components/home/homePrompt.ts');
+  const state = store.useAppStore.getState;
+  const { preferences, startupHomePrompt: startup } = state();
+  const key = store.homeDraftKey(original);
+  preferences.set(key, 'old');
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url === apiUrl('/account/status')) return new Response(null, { status: 503 });
+    if (url === apiUrl('/account/login')) return new Response(null, { status: 500 });
+    if (url === apiUrl('/account/status?refresh=true')) return Response.json({ account: original });
+    return Response.json({ providers: [], projects: [], agents: [], tasks: [], templates: [], models: [] });
+  });
+  await state().bootstrap();
+  const draft = startupHomePrompt(preferences, startup);
+  draft.write('x');
+  assert.equal(await state().loginOpenDesign(), false);
+  assert.equal(state().startupHomePrompt, startup);
+  assert.equal(draft.read(), 'x');
+  draft.write('xz');
+  assert.equal(preferences.get(key), 'old');
+  await state().syncAccountOnReturn();
+  assert.equal(state().accountStatus.userId, original.userId);
+  assert.equal(preferences.get(key), 'old');
+  assert.deepEqual(state().recoveredHome, { user: original.userId, text: 'xz' });
+  assert.equal([...storage.keys()].some(k => k.endsWith('.homeRecoveries')), false);
+});
+
+for (const { name, status } of [{ name: 'locked keychain', status: locked }, { name: 'expired session', status: reauth }]) {
+  for (const during of ['startup', 'failed sign-in']) {
+    for (const clear of [false, true]) {
+      test(`Home leaves the guest draft alone: ${name} during ${during}${clear ? ', then a clear' : ''}`, async t => {
+        const { store, apiUrl, vite } = await storeFixture(t);
+        const { startupHomePrompt } = await vite.ssrLoadModule('/src/components/home/homePrompt.ts');
+        const state = store.useAppStore.getState;
+        const { preferences, startupHomePrompt: startup } = state();
+        const lookup = Promise.withResolvers<void>();
+        const key = store.homeDraftKey(original);
+        let account: object = status;
+        preferences.set(store.homeDraftKey(guest), 'local');
+        preferences.set(key, 'old');
+        preferences.set(unassigned, 'earlier');
+        t.mock.method(globalThis, 'fetch', async (url: string) => {
+          if (url === apiUrl('/account/status')) {
+            await lookup.promise;
+            return during === 'startup' ? Response.json({ account }) : new Response(null, { status: 503 });
+          }
+          if (url === apiUrl('/account/login')) return new Response(null, { status: 500 });
+          if (url === apiUrl('/account/status?refresh=true')) return Response.json({ account });
+          return Response.json({ providers: [], projects: [], agents: [], tasks: [], templates: [], models: [] });
+        });
+        const complete = state().bootstrap();
+        const draft = startupHomePrompt(preferences, startup);
+        draft.write('new');
+        lookup.resolve();
+        await complete;
+        if (during === 'failed sign-in') assert.equal(await state().loginOpenDesign(), false);
+        assert.equal(state().accountStatus.signedIn, false);
+        assert.equal(state().startupHomePrompt, startup);
+        draft.write(clear ? '' : 'new text');
+        assert.equal(preferences.get(store.homeDraftKey(guest)), 'local');
+        assert.equal(preferences.get(unassigned), clear ? 'earlier' : 'earlier\n\nnew text');
+        account = original;
+        await state().syncAccountOnReturn();
+        assert.equal(preferences.get(key), 'old');
+        assert.equal(preferences.get(store.homeDraftKey(guest)), 'local');
+        assert.deepEqual(state().recoveredHome, clear ? undefined : { user: original.userId, text: 'new text' });
+      });
+    }
+  }
 }

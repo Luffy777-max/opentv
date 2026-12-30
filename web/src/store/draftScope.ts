@@ -6,6 +6,11 @@ export function agentDraftScope(account: AccountStatus | null) {
   return JSON.stringify([account.userId || account.email || account.accountScope, account.workspaceId]);
 }
 
+// A locked keychain or an expired session hides who is signed in. Neither confirms a guest.
+export function homeOwnerUnknown(account: AccountStatus | null) {
+  return !account || (!account.signedIn && Boolean(account.credentialError || account.reauthRequired));
+}
+
 // The hosted shell stores these logical draft slots in one session-only record.
 export function homeDraftKey(account: AccountStatus | null) {
   if (!account) return;

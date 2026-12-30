@@ -13,6 +13,7 @@ export interface StartupHomePrompt {
   value?: string;
   saved?: (key: string) => string | null;
   save?: (owner: AccountStatus | string) => void;
+  keep?: (value: string) => void; // Stores the text apart from every draft while its owner is unknown.
   resolved?: ReturnType<typeof homePrompt>;
 }
 
@@ -53,6 +54,7 @@ export function startupHomePrompt(preferences: Preferences, startup: StartupHome
         catch { /* fail-open: Without a snapshot the draft counts as unchanged. */ }
       }
       startup.value = value;
+      startup.keep?.(value);
       startup.save = owner => {
         // After an account change in another tab, only a signed-out result may take this text.
         if (startup.peerChange && (typeof owner === 'string' ? owner !== 'local' : owner.signedIn)) return;
@@ -63,6 +65,8 @@ export function startupHomePrompt(preferences: Preferences, startup: StartupHome
           : [agentDraftScope(owner), homeDraftKey(owner)];
         startup.resolved = homePrompt(preferences, scope, key);
         startup.resolved.write(withNewerDraft(preferences, startup, value, key));
+        startup.keep?.('');
+        startup.keep = undefined;
       };
     },
   };
