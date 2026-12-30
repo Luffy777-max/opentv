@@ -916,6 +916,12 @@ test('Home retries a failed startup lookup without assigning edits to an unconfi
   if (!studio) return;
   const { page, url } = studio;
   const home = '[data-testid="home-composer-input"]';
+  const peer = await page.browserContext().newPage();
+  await peer.goto(url + '/api/projects');
+  await page.bringToFront();
+  const peerSession = await peer.createCDPSession();
+  await peerSession.send('DOMStorage.enable');
+  let changes = 0;
   const original = { signedIn: true, userId: 'creator', workspaceId: 'one' };
   const other = { ...original, workspaceId: 'two' };
   const proposed = { ...other, workspaceConfirmationRequired: true };
@@ -985,9 +991,10 @@ test('Home retries a failed startup lookup without assigning edits to an unconfi
     account = target;
     const refreshed = page.waitForResponse(r => r.url().includes('/api/account/status?refresh=true'));
     // Exercise the account-change notification and ordinary focus retry independently.
-    if (peerChanged) await page.evaluate(() => window.dispatchEvent(new StorageEvent('storage', {
-      key: 'opentv.accountChanged', newValue: 'updated:peer:1',
-    })));
+    if (peerChanged) await peerSession.send('DOMStorage.setDOMStorageItem', {
+      storageId: { securityOrigin: new URL(url).origin, isLocalStorage: true },
+      key: 'opentv.accountChanged', value: `updated:peer:${++changes}`,
+    });
     else await page.evaluate(() => {
       const frame = document.body.appendChild(document.createElement('iframe'));
       frame.contentWindow?.focus();
