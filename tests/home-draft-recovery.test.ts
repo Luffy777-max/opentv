@@ -101,7 +101,7 @@ for (const { scenario, account, expected, clear, peerDraft, peerChange, login, c
       assert.equal(draft.read(), clear ? '' : 'new');
       await state().syncAccountOnReturn();
     }
-    assert.equal(store.homeDraftKey(state().accountStatus), store.homeDraftKey(account));
+    assert.equal(store.homeDraftKey(state().accountStatus), store.homeDraftKey(account === locked ? guest : account));
     assert.equal(preferences.get(store.homeDraftKey(unresolved)), 'unresolved workspace');
     assert.equal(preferences.get(store.homeDraftKey(workspace)), 'workspace');
     assert.equal(preferences.get(key), expected);

@@ -3,11 +3,17 @@ import { Button } from 'open-design-ui/button';
 import {
   recoveryUser, replaceUnassigned, savedRecoveryKey, UNASSIGNED_KEY, withoutText,
 } from '../../store/homeRecovery';
+import { homeOwnerUnknown } from '../../store/draftScope';
 import { useAppStore } from '../../store/useAppStore';
 import { useI18n } from '../../store/useI18n';
 
 export function HomeRecovery() {
-  const key = useAppStore(s => s.standalone ? savedRecoveryKey(s.accountStatus) : undefined);
+  const key = useAppStore(s => {
+    if (!s.standalone) return;
+    // A locked composer already displays the unassigned draft after reopening.
+    if (s.accountStatus && homeOwnerUnknown(s.accountStatus) && !s.startupHomePrompt.save) return;
+    return savedRecoveryKey(s.accountStatus);
+  });
   const text = useAppStore(s => {
     const user = s.standalone ? recoveryUser(s.accountStatus) : undefined;
     return user && s.recoveredHome?.user === user ? s.recoveredHome.text : undefined;

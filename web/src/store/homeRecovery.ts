@@ -3,7 +3,7 @@ import type { AppState } from './useAppStore';
 import type { AccountStatus } from '../../../shared/types.ts';
 import type { StartupHomePrompt } from '../components/home/homePrompt';
 import type { Preferences } from './preferences';
-import { agentDraftScope, homeOwnerUnknown } from './draftScope';
+import { agentDraftScope, homeOwnerUnknown, unassignedHomeDraft } from './draftScope';
 
 /** Startup text whose workspace was never confirmed. Kept in memory for the person who typed it. */
 export interface RecoveredHome {
@@ -12,7 +12,7 @@ export interface RecoveredHome {
 }
 
 // Text typed while a locked keychain or an expired session hides its owner.
-export const UNASSIGNED_KEY = 'homeDraft.recovery.unassigned';
+export const UNASSIGNED_KEY = unassignedHomeDraft;
 
 export function recoveryKey(account: AccountStatus | null) {
   if (!account?.signedIn || !account.userId || !account.workspaceId || !account.accountScope ||
@@ -88,7 +88,10 @@ export function settleHomeOwner(store: StoreApi<AppState>, state: AppState, prev
   const startup = previous.startupHomePrompt;
   if (homeOwnerUnknown(next)) {
     if (startupDraftScope && !previous.startupDraftScope) state.startupHomePrompt.save?.(startupDraftScope);
-    if (next && next !== previous.accountStatus) keepUnassigned(preferences, state.startupHomePrompt);
+    if (next && next !== previous.accountStatus) {
+      if (startup !== state.startupHomePrompt) startup.save?.(next);
+      else keepUnassigned(preferences, startup);
+    }
     return;
   }
   // Any first signed-out result takes the text. A signed-in one must not replace that account's draft.

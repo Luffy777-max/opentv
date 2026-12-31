@@ -1117,8 +1117,8 @@ test('Home keeps text typed behind a locked keychain apart from the guest draft'
   assert.equal(await value(), 'early text');
   await page.reload();
   await ready();
-  assert.equal(await value(), 'guest draft');
-  assert.equal(await value(recovery), 'early text');
+  assert.equal(await value(), 'early text');
+  assert.equal(await page.$(recovery), null);
   account = { signedIn: true, userId: 'creator', workspaceId: 'A' };
   await page.reload();
   await ready();
