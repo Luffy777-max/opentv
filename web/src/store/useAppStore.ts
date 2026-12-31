@@ -18,7 +18,7 @@ import { useSyncExternalStore } from 'react';
 import type { Preferences } from './preferences';
 import type { CreateProjectInput } from './createProject';
 import type { StartupHomePrompt } from '../components/home/homePrompt';
-import { beginPeerHomeChange, recheckHomeOwner, saveHomeRecovery, settleHomeOwner, startupOwnerLookup, type RecoveredHome } from './homeRecovery';
+import { beginPeerHomeChange, recheckHomeOwner, saveHomeRecovery, settleHomeOwner, startupOwnerLookup } from './homeRecovery';
 import { agentDraftScope } from './draftScope';
 import { createUiPreferencesSync } from './uiPreferencesSync';
 import { createStore, useStore, type StoreApi } from 'zustand';
@@ -750,7 +750,6 @@ export interface AppState extends ConfirmationState {
   uiEvents: EventTarget;
   preferences: Preferences;
   startupHomePrompt: StartupHomePrompt;
-  recoveredHome?: RecoveredHome;
   theme: ThemeMode;
   locale: Locale;
   languagePreference: LanguagePreference;
@@ -3615,15 +3614,16 @@ function createAppStore(
 
   refreshAccount: async (refresh, opts) => {
     if (!mountedBuild && opts?.fromOtherTab) beginPeerHomeChange(store);
-    if (!mountedBuild && opts?.homeReturn) await startupOwnerLookup(store);
     if (pendingAccountChange) await pendingAccountChange.catch(() => null);
     if (signal.aborted) return null;
     const version = ++accountRequest;
     const summary = billingVersion;
+    if (!mountedBuild && opts?.homeReturn) await startupOwnerLookup(store);
+    if (!mountedBuild && (signal.aborted || version !== accountRequest)) return get().accountStatus;
     const result = await accountSnapshot(capabilities, refresh);
     if (version !== accountRequest) return get().accountStatus;
     // After a failed sign-in, unassigned text stays in the composer unless the session is signed out.
-    if (!result.ok || (opts?.failedLogin && result.data.accountStatus.signedIn && get().startupHomePrompt.save)) {
+    if (!result.ok || (!mountedBuild && opts?.failedLogin && result.data.accountStatus.signedIn && get().startupHomePrompt.save)) {
       if (opts?.fromOtherTab && get().loginNotice === 'starting') set({ loginNotice: undefined });
       return null;
     }
@@ -4615,7 +4615,7 @@ function createAppStore(
   handleAppEvent: (event) => {
     const state = get();
     if (event.type === 'account:updated') {
-      state.startupHomePrompt.recoveryScope = null;
+      if (!mountedBuild) state.startupHomePrompt.recoveryScope = null;
       if (!state.standalone || state.accountStatus?.signedIn) return;
       if (stopLoginPoll?.isActive()) {
         // A focus check started before credentials landed may still be in flight.
@@ -4872,7 +4872,8 @@ function createAppStore(
     }
     const before = previous.accountStatus;
     const next = state.accountStatus;
-    settleHomeOwner(store, state, previous);
+    if (!mountedBuild && state.standalone) settleHomeOwner(store, state, previous);
+    else if (!before && next && !next.signedIn) previous.startupHomePrompt.save?.(next);
     if (before !== next && (agentDraftScope(before) !== agentDraftScope(next) ||
         before?.accountScope !== next?.accountScope)) {
       accountLifetime.abort();

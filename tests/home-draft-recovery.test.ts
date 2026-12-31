@@ -99,6 +99,7 @@ for (const { scenario, account, expected, clear, peerDraft, peerChange, login, c
       assert.equal(state().accountStatus?.credentialError, locked.credentialError);
       assert.equal(preferences.get(store.homeDraftKey(guest)), 'local');
       assert.equal(draft.read(), clear ? '' : 'new');
+      assert.equal(preferences.get(unassigned), clear ? null : 'new');
       await state().syncAccountOnReturn();
     }
     assert.equal(store.homeDraftKey(state().accountStatus), store.homeDraftKey(account === locked ? guest : account));
@@ -106,7 +107,7 @@ for (const { scenario, account, expected, clear, peerDraft, peerChange, login, c
     assert.equal(preferences.get(store.homeDraftKey(workspace)), 'workspace');
     assert.equal(preferences.get(key), expected);
     assert.equal(preferences.get(store.homeDraftKey(other)), 'other');
-    assert.equal(preferences.get(store.homeDraftKey(guest)), account === guest || account === locked ? (clear ? '' : 'new') : 'local');
+    assert.equal(preferences.get(store.homeDraftKey(guest)), account === guest ? (clear ? '' : 'new') : 'local');
   });
 }
 
@@ -155,7 +156,12 @@ for (const scenario of ['match', 'cleared', 'no hint', 'late hint', 'rotated', '
     assert.equal(record(), before);
     const recovery = [...storage].find(([k]) => k.endsWith('.homeRecoveries'))?.[1];
     if (scenario === 'match') assert.match(recovery ?? '', /startup writing/);
-    else assert.equal(recovery, undefined);
+    else {
+      const { savedRecoveryKey } = await vite.ssrLoadModule('/src/store/homeRecovery.ts');
+      const visible = savedRecoveryKey(account);
+      if (visible) assert.equal(preferences.get(visible), null);
+      assert.equal(preferences.get(unassigned), scenario === 'cleared' ? null : 'startup writing');
+    }
   });
 }
 
@@ -170,6 +176,7 @@ for (const { scenario, recovered, clear, peerDraft, focus, expected } of [
   { scenario: 'signed-out recovery keeps a clear', recovered: guest, clear: true, expected: null },
   { scenario: 'expired session keeps an edit', recovered: reauth, expected: 'new' },
   { scenario: 'focus refresh keeps an edit', recovered: original, focus: true, expected: 'new' },
+  { scenario: 'focus refresh with a newer peer edit', recovered: original, focus: true, peerDraft: true, expected: 'peer\n\nnew' },
   { scenario: 'focus refresh keeps a clear', recovered: original, focus: true, clear: true, expected: null },
 ]) {
   test('Home waits for the startup project list before assigning text: ' + scenario, async t => {
@@ -190,6 +197,7 @@ for (const { scenario, recovered, clear, peerDraft, focus, expected } of [
       if (url === apiUrl('/account/login')) return new Response(null, { status: 500 });
       if (url === apiUrl('/account/status')) {
         await lookup.promise;
+        if (focus) return Response.json({ account: guest });
         return new Response(null, { status: 503 });
       }
       if (url === apiUrl('/account/status?refresh=true')) {
@@ -206,7 +214,11 @@ for (const { scenario, recovered, clear, peerDraft, focus, expected } of [
     const returning = focus ? state().syncAccountOnReturn() : undefined;
     if (!focus) assert.equal(await state().loginOpenDesign(), false);
     // Give an early account check time to finish and claim the text.
-    if (focus) await delay(50);
+    if (focus) {
+      lookup.resolve();
+      await delay(50);
+      assert.equal(state().accountStatus, null);
+    }
     assert.equal(preferences.get(key), peerDraft ? 'peer' : 'old');
     projects.resolve();
     await state().bootstrap('local');
@@ -216,12 +228,11 @@ for (const { scenario, recovered, clear, peerDraft, focus, expected } of [
     assert.equal(preferences.get(key), expected);
     assert.equal(preferences.get(store.homeDraftKey(guest)), 'local');
     assert.equal(preferences.get(unassigned), null);
-    assert.equal(state().recoveredHome, undefined);
   });
 }
 
 test('Home keeps unassigned text in the composer after a failed sign-in, then sets it aside', async t => {
-  const { store, apiUrl, vite, storage } = await storeFixture(t);
+  const { store, apiUrl, vite } = await storeFixture(t);
   const { startupHomePrompt } = await vite.ssrLoadModule('/src/components/home/homePrompt.ts');
   const state = store.useAppStore.getState;
   const { preferences, startupHomePrompt: startup } = state();
@@ -244,8 +255,7 @@ test('Home keeps unassigned text in the composer after a failed sign-in, then se
   await state().syncAccountOnReturn();
   assert.equal(state().accountStatus.userId, original.userId);
   assert.equal(preferences.get(key), 'old');
-  assert.deepEqual(state().recoveredHome, { user: original.userId, text: 'xz' });
-  assert.equal([...storage.keys()].some(k => k.endsWith('.homeRecoveries')), false);
+  assert.equal(preferences.get(unassigned), 'xz');
 });
 
 for (const { name, status } of [{ name: 'locked keychain', status: locked }, { name: 'expired session', status: reauth }]) {
@@ -278,16 +288,50 @@ for (const { name, status } of [{ name: 'locked keychain', status: locked }, { n
         await complete;
         if (during === 'failed sign-in') assert.equal(await state().loginOpenDesign(), false);
         assert.equal(state().accountStatus.signedIn, false);
-        assert.equal(state().startupHomePrompt, startup);
-        draft.write(clear ? '' : 'new text');
+        assert.equal(draft.read(), 'earlier\n\nnew');
+        draft.write(clear ? 'earlier' : 'earlier\n\nnew text');
         assert.equal(preferences.get(store.homeDraftKey(guest)), 'local');
         assert.equal(preferences.get(unassigned), clear ? 'earlier' : 'earlier\n\nnew text');
         account = original;
         await state().syncAccountOnReturn();
         assert.equal(preferences.get(key), 'old');
         assert.equal(preferences.get(store.homeDraftKey(guest)), 'local');
-        assert.deepEqual(state().recoveredHome, clear ? undefined : { user: original.userId, text: 'new text' });
+        assert.equal(preferences.get(unassigned), clear ? 'earlier' : 'earlier\n\nnew text');
       });
     }
   }
+}
+
+test('Home reads both generations of locked writing without resurrecting a dismissed copy', async t => {
+  const { vite, storage } = await storeFixture(t);
+  const { localPreferences, storagePrefix } = await vite.ssrLoadModule('/src/store/preferences.ts');
+  const old = storagePrefix + 'homeDrafts';
+  storage.set(old, JSON.stringify([[unassigned, 'before upgrade'], ['homeDraft.private', 'private']]));
+  assert.equal(localPreferences().get(unassigned), 'before upgrade');
+  storage.set(storagePrefix + 'homeRecoveries', JSON.stringify([[unassigned, 'recent']]));
+  const draft = localPreferences();
+  assert.equal(draft.get(unassigned), 'before upgrade\n\nrecent');
+  draft.set(unassigned, draft.get(unassigned) + ' edit');
+  assert.equal(localPreferences().get(unassigned), 'before upgrade\n\nrecent edit');
+  draft.set(unassigned, '');
+  assert.equal(localPreferences().get(unassigned), null);
+  assert.equal(localPreferences().get('homeDraft.private'), 'private');
+});
+
+for (const action of ['edit', 'clear', 'peer']) {
+  test('Home keeps locked writing separate after guest confirmation: ' + action, async t => {
+    const { store, vite } = await storeFixture(t);
+    const { startupHomePrompt } = await vite.ssrLoadModule('/src/components/home/homePrompt.ts');
+    const { localPreferences } = await vite.ssrLoadModule('/src/store/preferences.ts');
+    const { preferences, startupHomePrompt: startup } = store.useAppStore.getState();
+    preferences.set('homeDraft', 'guest');
+    const draft = startupHomePrompt(preferences, startup);
+    draft.write('x');
+    if (action === 'clear') draft.write('');
+    store.useAppStore.setState({ accountStatus: locked });
+    if (action === 'peer') localPreferences().set('homeDraft', 'peer');
+    store.useAppStore.setState({ accountStatus: guest });
+    assert.equal(localPreferences().get('homeDraft'), action === 'peer' ? 'peer' : 'guest');
+    assert.equal(localPreferences().get(unassigned), action === 'clear' ? null : 'x');
+  });
 }

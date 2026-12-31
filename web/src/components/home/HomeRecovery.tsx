@@ -1,8 +1,6 @@
 import { useState } from 'react';
 import { Button } from 'open-design-ui/button';
-import {
-  recoveryUser, replaceUnassigned, savedRecoveryKey, UNASSIGNED_KEY, withoutText,
-} from '../../store/homeRecovery';
+import { savedRecoveryKey } from '../../store/homeRecovery';
 import { homeOwnerUnknown } from '../../store/draftScope';
 import { useAppStore } from '../../store/useAppStore';
 import { useI18n } from '../../store/useI18n';
@@ -11,36 +9,15 @@ export function HomeRecovery() {
   const key = useAppStore(s => {
     if (!s.standalone) return;
     // A locked composer already displays the unassigned draft after reopening.
-    if (s.accountStatus && homeOwnerUnknown(s.accountStatus) && !s.startupHomePrompt.save) return;
+    if (s.accountStatus && homeOwnerUnknown(s.accountStatus)) return;
     return savedRecoveryKey(s.accountStatus);
   });
-  const text = useAppStore(s => {
-    const user = s.standalone ? recoveryUser(s.accountStatus) : undefined;
-    return user && s.recoveredHome?.user === user ? s.recoveredHome.text : undefined;
-  });
-  function dismiss() {
-    const { preferences, recoveredHome } = useAppStore.getState();
-    if (!recoveredHome || recoveredHome.text !== text) return;
-    replaceUnassigned(preferences, recoveredHome.text, '');
-    useAppStore.setState({ recoveredHome: undefined });
-  }
-  return (
-    <>
-      {text && <RecoveredCopy text={text} onDismiss={dismiss} />}
-      {key && <SavedRecovery key={key} storageKey={key} />}
-    </>
-  );
-}
-
-// The composer already shows text from this session that has no owner yet.
-function composerText(storageKey: string) {
-  const { startupHomePrompt } = useAppStore.getState();
-  return storageKey === UNASSIGNED_KEY && startupHomePrompt.save ? startupHomePrompt.value ?? '' : '';
+  return key ? <SavedRecovery key={key} storageKey={key} /> : null;
 }
 
 function SavedRecovery({ storageKey }: { storageKey: string }) {
   const preferences = useAppStore(s => s.preferences);
-  const read = () => withoutText(preferences.get(storageKey) ?? '', composerText(storageKey));
+  const read = () => preferences.get(storageKey) ?? '';
   const [text, setText] = useState(() => {
     try { return read(); }
     catch { // fail-open: Unavailable storage must not block the composer.
@@ -53,7 +30,7 @@ function SavedRecovery({ storageKey }: { storageKey: string }) {
     try {
       const latest = read();
       if (latest !== text) return setText(latest);
-      preferences.set(storageKey, composerText(storageKey));
+      preferences.set(storageKey, '');
       setText('');
     } catch {
       // fail-open: Keep the recovered text visible if storage is unavailable.

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { agentDraftScope, homeDraftKey, homeDraftSlot, homeOwnerUnknown } from '../../store/draftScope';
+import { agentDraftScope, homeDraftKey, homeDraftSlot } from '../../store/draftScope';
 import { useAppStore } from '../../store/useAppStore';
 
 // The locally stored identity owns the draft until the account status arrives.
@@ -12,8 +12,8 @@ export function useHomeDraftScope() {
   const local = !account && hint;
   const storageKey = local ? (local === 'local' ? 'homeDraft' : 'homeDraft.' + local) : homeDraftKey(account);
   const promptScope = homeDraftSlot(local || agentDraftScope(account), storageKey);
-  const pending = !account ? !hint : homeOwnerUnknown(account) && Boolean(startup.save);
+  const pending = !account && !hint;
   // Keep callbacks from in-flight submissions pointing at the same collections.
   const scope = pending || initial.resolved?.slot === promptScope ? 'startup' : promptScope;
-  return { drafts, scope, promptScope, storageKey: pending ? undefined : storageKey, startup: pending ? startup : undefined };
+  return { drafts, scope, promptScope, storageKey, startup: pending ? startup : undefined };
 }

@@ -697,11 +697,8 @@ for (const { event, key, during, result, clear, httpError, keychainLocked } of [
       refresh.resolve();
       const response = await answered;
       if (httpError) assert.equal(response.status(), 500);
-      if (checked) {
-        await (await checked).text();
-        await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
-        assert.equal(await page.$eval(home, el => el.getAttribute('data-draft-ready')), 'false');
-      } else await page.waitForSelector(home + '[data-draft-ready="true"]');
+      if (checked) await (await checked).text();
+      await page.waitForSelector(home + '[data-draft-ready="true"]');
     }
     const value = () => page.$eval(home, el => (el as HTMLTextAreaElement).value);
     async function reopen(identity: object) {
@@ -1064,6 +1061,11 @@ test('Home recovers early writing separately after a 503 only for a matching wor
   const recovered = () => page.$eval(recovery, el => (el as HTMLTextAreaElement).value);
   assert.equal(await recovered(), 'unassigned writing');
   await page.locator(home).fill('later edit');
+  account = { ...original, userId: 'another', accountScope: 'another-session' };
+  await page.reload();
+  await ready();
+  assert.equal(await value(), '');
+  assert.equal(await page.$(recovery), null);
   account = { ...original, workspaceId: 'B', accountScope: 'session-B', activeWorkspace: { workspaceId: 'B' } };
   await page.reload();
   await ready();
